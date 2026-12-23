@@ -1,0 +1,117 @@
+name: Netlify deploy status
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  statuses: write
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Report Netlify production deploy result on the pushed commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NETLIFY_AUTH_TOKEN: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          NETLIFY_SITE_ID: 0595a55d-df68-4177-98a0-606256cf33f5
+          NETLIFY_SITE_NAME: gunasurya-portfolio
+          COMMIT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          cat > "$RUNNER_TEMP/netlify-status.mjs" <<'EOF'
+          // Posts the Netlify production deploy result for this commit as a GitHub commit status.
+          // Netlify posts commit statuses only for pull request Deploy Previews, not for production pushes.
+          const GITHUB_API = 'https://api.github.com';
+          const NETLIFY_API = 'https://api.netlify.com/api/v1';
+
+          const ghToken = process.env.GH_TOKEN;
+          const netlifyToken = process.env.NETLIFY_AUTH_TOKEN;
+          const siteId = process.env.NETLIFY_SITE_ID;
+          const siteName = process.env.NETLIFY_SITE_NAME;
+          const sha = process.env.COMMIT_SHA;
+          const repo = process.env.REPO;
+          const context = `netlify/${siteName}`;
+
+          if (!ghToken || !netlifyToken || !siteId || !siteName || !sha || !repo) {
+            console.error('Missing GH_TOKEN, NETLIFY_AUTH_TOKEN, NETLIFY_SITE_ID, NETLIFY_SITE_NAME, COMMIT_SHA or REPO');
+            process.exit(1);
+          }
+
+          const adminUrl = `https://app.netlify.com/projects/${siteName}`;
+          const liveUrl = `https://${siteName}.netlify.app/`;
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          async function setStatus(state, description, targetUrl) {
+            const response = await fetch(`${GITHUB_API}/repos/${repo}/statuses/${sha}`, {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${ghToken}`,
+                Accept: 'application/vnd.github+json',
+                'Content-Type': 'application/json',
+                'User-Agent': 'netlify-deploy-status',
+                'X-GitHub-Api-Version': '2022-11-28',
+              },
+              body: JSON.stringify({ state, description: description.slice(0, 140), context, target_url: targetUrl }),
+            });
+            if (!response.ok) {
+              throw new Error(`GitHub status update failed (${response.status}): ${await response.text()}`);
+            }
+          }
+
+          async function getDeploy() {
+            const response = await fetch(`${NETLIFY_API}/sites/${siteId}/deploys?per_page=20`, {
+              headers: { Authorization: `Bearer ${netlifyToken}` },
+            });
+            if (!response.ok) {
+              throw new Error(`Netlify API failed (${response.status}): ${await response.text()}`);
+            }
+            const deploys = await response.json();
+            return deploys.find((deploy) => deploy.commit_ref === sha && deploy.context === 'production') || null;
+          }
+
+          const MAX_WAIT_MS = 15 * 60 * 1000;
+          const POLL_MS = 10 * 1000;
+          const start = Date.now();
+          let pendingSet = false;
+
+          while (Date.now() - start < MAX_WAIT_MS) {
+            let deploy = null;
+            try {
+              deploy = await getDeploy();
+            } catch (error) {
+              console.log(error.message);
+            }
+
+            if (deploy) {
+              const deployUrl = `${adminUrl}/deploys/${deploy.id}`;
+              if (deploy.state === 'ready') {
+                await setStatus('success', 'Netlify production deploy is ready.', liveUrl);
+                console.log(`Deploy ${deploy.id} is ready. Commit status set to success.`);
+                process.exit(0);
+              }
+              if (deploy.state === 'error' || deploy.state === 'rejected') {
+                await setStatus('failure', `Netlify production deploy failed (${deploy.state}).`, deployUrl);
+                console.log(`Deploy ${deploy.id} is ${deploy.state}. Commit status set to failure.`);
+                process.exit(0);
+              }
+              if (!pendingSet) {
+                await setStatus('pending', 'Netlify production deploy is in progress.', deployUrl);
+                console.log(`Deploy ${deploy.id} is ${deploy.state}. Commit status set to pending.`);
+                pendingSet = true;
+              }
+            } else if (!pendingSet) {
+              await setStatus('pending', 'Waiting for the Netlify production deploy to start.', `${adminUrl}/deploys`);
+              console.log('No Netlify deploy found for this commit yet. Commit status set to pending.');
+              pendingSet = true;
+            }
+
+            await sleep(POLL_MS);
+          }
+
+          await setStatus('error', 'Timed out waiting for the Netlify production deploy.', `${adminUrl}/deploys`);
+          console.log('Timed out waiting for the Netlify deploy. Commit status set to error.');
+          EOF
+          node "$RUNNER_TEMP/netlify-status.mjs"
